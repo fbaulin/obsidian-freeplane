@@ -1,10 +1,17 @@
 import { wikiLabel } from './md';
 let context: CanvasRenderingContext2D | null = null;
+let layoutFamily = '';
+/** Set once per synchronous layout, using the view's own window and font. */
+export function useTextMetrics(element: HTMLElement) {
+  const doc = element.ownerDocument;
+  context = doc.createElement('canvas').getContext('2d');
+  layoutFamily = doc.defaultView!.getComputedStyle(element).fontFamily;
+}
 export const inlinePattern = /(!?\[\[[^\]\n]*\]\]|\*\*\*[^*\n]+\*\*\*|\*\*[^*\n]+\*\*|(?<![\p{L}\p{N}_])__(?=\S)[^_\n]+?__(?![\p{L}\p{N}_])|\*[^*\n]+\*|(?<![\p{L}\p{N}_])_(?=\S)[^_\n]+?_(?![\p{L}\p{N}_]))/gu;
 export function textPixels(text: string, size = 13, bold = false, italic = false, family?: string): number {
   context ||= document.createElement('canvas').getContext('2d');
   if (!context) return Array.from(text).length * size * 0.55;
-  context.font = `${italic ? 'italic ' : ''}${bold ? '700 ' : ''}${size}px ${family || getComputedStyle(document.body).fontFamily || 'sans-serif'}`;
+  context.font = `${italic ? 'italic ' : ''}${bold ? '700 ' : ''}${size}px ${family || layoutFamily || getComputedStyle(document.body).fontFamily || 'sans-serif'}`;
   return context.measureText(text).width;
 }
 export function characterLimitPixels(chars: number, size = 13, family?: string): number {

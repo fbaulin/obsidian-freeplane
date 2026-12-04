@@ -1,4 +1,5 @@
 .fp-view {
+  font-family: var(--font-text);
   position: relative;
   display: flex;
   flex: 1 1 0;
@@ -48,6 +49,9 @@
 
 .fp-svg {
   display: block;
+  max-width: none !important;
+  max-height: none !important;
+  flex-shrink: 0;
 }
 
 .fp-search-bar {
@@ -165,6 +169,8 @@
 }
 
 .fp-node text {
+  font-family: var(--font-text);
+  letter-spacing: 0;
   fill: var(--text-normal);
   font-size: 13px;
   pointer-events: none;
@@ -195,11 +201,14 @@
   position: absolute;
   z-index: 20;
   font-size: 13px;
-  padding: 2px 6px;
-  border: 1px solid var(--interactive-accent);
+  padding: 7px 10px;
+  border: 0;
+  box-shadow: none !important;
+  outline: none;
+  letter-spacing: 0;
   background: var(--background-primary);
   color: var(--text-normal);
-  border-radius: 4px;
+  border-radius: 7px;
 }
 
 .fp-viewport-editor {

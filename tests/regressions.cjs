@@ -1,11 +1,11 @@
 const assert = require('assert/strict'), fs = require('fs'), vm = require('vm'), path = require('path');
 const { execFileSync } = require('child_process');
 const ts = require('typescript'), esbuild = require('esbuild');
-const tmp = fs.mkdtempSync('/tmp/freeplane-tests-');
+const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'freeplane-tests-'));
 function moduleFrom(file) { const out = path.join(tmp, path.basename(file)+'.cjs'); esbuild.buildSync({entryPoints:[file],bundle:true,platform:'node',format:'cjs',outfile:out}); return require(out); }
 function parseBody(xml) {
  const script = `import sys,json,xml.etree.ElementTree as E\ndef f(e):\n c=[]\n if e.text:c.append({'nodeType':3,'nodeValue':e.text})\n for x in e:\n  c.append(f(x))\n  if x.tail:c.append({'nodeType':3,'nodeValue':x.tail})\n return {'nodeType':1,'nodeName':e.tag,'tagName':e.tag,'attrs':e.attrib,'childNodes':c,'textContent':''.join(e.itertext())}\nprint(json.dumps(f(E.fromstring(sys.stdin.read()).find('body'))))`;
- const root = JSON.parse(execFileSync('python3',['-c',script],{input:xml.replace(/&nbsp;/g,'&#160;'),encoding:'utf8'}));
+  const root = JSON.parse(execFileSync(process.env.PYTHON || 'python3',['-X','utf8','-c',script],{input:xml.replace(/&nbsp;/g,'&#160;'),encoding:'utf8'}));
  function bind(n,parent) { n.parentElement=parent;n.children=(n.childNodes||[]).filter(x=>x.nodeType===1);for(const c of n.childNodes||[])bind(c,n);n.getAttribute=k=>n.attrs?.[k]||null;n.querySelectorAll=t=>n.children.flatMap(c=>[...(c.tagName===t?[c]:[]),...c.querySelectorAll(t)]);n.querySelector=t=>n.querySelectorAll(t)[0]||null;return n; } return bind(root,null);
 }
 const rich = moduleFrom('src/mm/richMarkdown.ts');
@@ -105,4 +105,48 @@ for(const name of ['', '../notes', '.obsidian', 'a/b', 'CON', 'bad:folder']) ass
 config.applySettings({searchIndexFolder:'Индекс карт',nodeMaxWidthSymbols:65});
 assert.equal(config.settings.searchIndexFolder,'Индекс карт');assert.equal(config.settings.nodeMaxWidthSymbols,65);
 config.applySettings({searchIndexFolder:'../bad'});assert.equal(config.settings.searchIndexFolder,'Freeplane search index');
+const viewportMethods = ast.statements.find(ts.isClassDeclaration).members.filter(m => ['rememberViewport','restoreViewport','viewportGeometryChanged','recordViewportGeometry','onViewportResize','measureMd','registerHostEvent'].includes(m.name?.getText(ast))).map(m=>m.getText(ast)).join('\n');
+const vc = {result:null};
+vm.runInNewContext(ts.transpile('class V{'+viewportMethods+'}\nresult=new V();'),vc);
+const vv=vc.result;
+Object.assign(vv,{pendingViewport:false,zoom:2,layout:{viewBox:[-2000,-1500,5000,4000]},canvasEl:{clientWidth:800,clientHeight:600,scrollLeft:4200,scrollTop:3100}});
+vv.rememberViewport();assert.equal(vv.viewportState.x,300);assert.equal(vv.viewportState.y,200);
+vv.pendingViewport=true;vv.canvasEl.clientWidth=0;vv.restoreViewport();assert(vv.pendingViewport);
+vv.canvasEl.clientWidth=1000;vv.canvasEl.scrollLeft=0;vv.canvasEl.scrollTop=0;vv.applyZoom=()=>{};
+vv.restoreViewport();assert.equal(vv.canvasEl.scrollLeft,4100);assert.equal(vv.canvasEl.scrollTop,3100);assert(!vv.pendingViewport);
+// A pop-out can resize horizontally without ever becoming zero-sized. A
+// clamped scroll event may arrive before ResizeObserver or the migration hook.
+vv.canvasEl.ownerDocument={};vv.canvasEl.clientWidth=1400;vv.canvasEl.scrollLeft=0;
+vv.rememberViewport();assert(vv.pendingViewport);assert.equal(vv.viewportState.x,300);
+vv.onViewportResize();assert.equal(vv.canvasEl.scrollLeft,3900);assert.equal(vv.canvasEl.scrollTop,3100);
+assert.equal(vv.viewportState.x,300);assert.equal(vv.viewportState.y,200);assert.equal(vv.zoom,2);
+// Further destination layout passes and moving back must preserve that center.
+vv.canvasEl.clientWidth=1200;vv.onViewportResize();assert.equal(vv.canvasEl.scrollLeft,4000);
+vv.canvasEl.ownerDocument={};vv.canvasEl.clientWidth=800;vv.onViewportResize();assert.equal(vv.canvasEl.scrollLeft,4200);
+// Same-sized adoption must also recover a reset scroll offset.
+vv.canvasEl.ownerDocument={};vv.canvasEl.scrollLeft=0;vv.rememberViewport();vv.onViewportResize();assert.equal(vv.canvasEl.scrollLeft,4200);
+// Once settled, ordinary panning is still recorded rather than undone.
+vv.canvasEl.scrollLeft+=100;vv.rememberViewport();vv.onViewportResize();assert.equal(vv.viewportState.x,350);assert.equal(vv.canvasEl.scrollLeft,4300);
+console.log('Passed: pop-out horizontal resize, early scroll events, repeated layout, return migration and subsequent panning.');
+vv.mdPass=1;vv.canvasEl.clientWidth=0;vv.svg={querySelectorAll(){throw Error('hidden view must not be measured')}};assert.equal(vv.measureMd(1),false);
+const events=()=>({listeners:new Set(),addEventListener(t,f){this.listeners.add(f)},removeEventListener(t,f){this.listeners.delete(f)}});
+const oldDoc=events(),newDoc=events();let migrate,cleanup;
+vv.contentEl={ownerDocument:oldDoc,onWindowMigrated(fn){migrate=fn;return ()=>{}}};vv.register=fn=>cleanup=fn;vv.cancelPointerInteraction=()=>{};
+const listener=()=>{};vv.registerHostEvent(oldDoc,'pointerup',listener);assert(oldDoc.listeners.has(listener));
+vv.contentEl.ownerDocument=newDoc;migrate();assert(!oldDoc.listeners.has(listener));assert(newDoc.listeners.has(listener));cleanup();assert(!newDoc.listeners.has(listener));
+console.log('Passed: viewport restoration, hidden-view metrics and pop-out event migration.');
+const resizeMethod=ast.statements.find(ts.isClassDeclaration).members.find(m=>m.name?.getText(ast)==='resizeInlineEditor').getText(ast);
+const ec={result:null,settings:{nodeMaxWidthSymbols:60,nodeMaxHeightLines:20},characterLimitPixels:(_n,size)=>size/13*300,textPixels:(line,size,bold)=>line.length*size*(bold?0.7:0.5)};
+vm.runInNewContext(ts.transpile('class V{'+resizeMethod+'}\nresult=new V();'),ec);
+for(const scale of [0.5,1,2]) {
+ const editor={value:'a'.repeat(100),style:{},classList:{contains:()=>false},scrollHeight:40,ownerDocument:{defaultView:{getComputedStyle:()=>({fontFamily:'test',fontWeight:'700',fontStyle:'normal'})}}};
+ ec.result.resizeInlineEditor(editor,13*scale,scale);
+ assert.equal(editor.style.width,Math.ceil(322*scale)+'px');
+ assert.equal(editor.style.padding,`${7*scale}px ${10*scale}px`);
+ assert.equal(editor.style.lineHeight,`${16*scale}px`);
+}
+const body=parseBody('<html><body><p><font face="Dialog"><span>Детали <b>узла</b></span></font></p></body></html>');
+const richNode={children:[{nodeName:'richcontent',getAttribute:()=> 'DETAILS',getElementsByTagName:()=>[body]}]};
+assert.equal(xml.richContentPreviewSource(richNode,'DETAILS'),'Детали **узла**');
+console.log('Passed: editor width/padding at three zoom levels and XHTML details conversion.');
 fs.rmSync(tmp,{recursive:true});

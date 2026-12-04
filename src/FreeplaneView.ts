@@ -1,9 +1,9 @@
 import { searchPattern, SearchOptions } from "./searchReplace";
 import { wikiLabel } from "./mm/md";
 import { toggleEmphasis, insertMath } from "./editorFormatting";
-import { characterLimitPixels, textPixels } from "./mm/textMetrics";
+import { characterLimitPixels, textPixels, useTextMetrics } from "./mm/textMetrics";
 import { branchSide } from "./mm/xml";
-import { nodeTextSource } from "./mm/xml";
+import { nodeTextSource, richContentPreviewSource } from "./mm/xml";
 import { FileView, TFile, Notice, WorkspaceLeaf, Menu, MarkdownRenderer, Component } from "obsidian";
 import { SnapshotHistory } from "./history";
 import { parseMm, serializeDoc, serializeMm, serializeNodeClipboard, parseNodeClipboard, nodeById, setText, toggleFolded, richContentSource, setRichContent, moveNode } from "./mm/xml";
@@ -18,6 +18,10 @@ import { askRecovery, askConfirm } from "./ui/RecoveryPrompt";
 import { RenameFile } from "./ui/RenameFile";
 
 export const VIEW_TYPE_FREEPLANE = "freeplane-mm-view";
+
+function isTextArea(target: EventTarget | null): target is HTMLTextAreaElement {
+  return (target as Element | null)?.tagName === "TEXTAREA";
+}
 
 export class FreeplaneView extends FileView {
   plugin: any;
@@ -79,6 +83,82 @@ export class FreeplaneView extends FileView {
   keyboardViewportFrame = 0;
   keyboardViewportTimer = 0;
   keyboardRestoreToken = 0;
+  viewportState: { x: number; y: number; zoom: number } | null = null;
+  pendingViewport = true;
+  viewportGeometry: { document: Document; width: number; height: number } | null = null;
+
+  get ownerWindow() { return this.contentEl.ownerDocument.defaultView!; }
+
+  /** Rebind listeners when the view is adopted into another Obsidian window. */
+  registerHostEvent(target: Document | Window, type: string, handler: any, options?: boolean) {
+    const isDocument = target === this.contentEl.ownerDocument;
+    let current: Document | Window = target;
+    current.addEventListener(type, handler, options);
+    const off = this.contentEl.onWindowMigrated(() => {
+      current.removeEventListener(type, handler, options);
+      this.cancelPointerInteraction();
+      current = isDocument ? this.contentEl.ownerDocument : this.ownerWindow;
+      current.addEventListener(type, handler, options);
+    });
+    this.register(() => { off(); current.removeEventListener(type, handler, options); });
+  }
+
+  getState() {
+    this.rememberViewport();
+    return { ...super.getState(), viewport: this.viewportState };
+  }
+
+  async setState(state: any, result: any) {
+    const v = state?.viewport;
+    this.viewportState = v && [v.x, v.y, v.zoom].every(Number.isFinite) && v.zoom >= 0.1 && v.zoom <= 3
+      ? { x: v.x, y: v.y, zoom: v.zoom } : null;
+    this.pendingViewport = true;
+    await super.setState(state, result);
+    this.restoreViewport();
+  }
+
+  rememberViewport() {
+    if (this.pendingViewport || !this.layout || !this.canvasEl?.clientWidth || !this.canvasEl.clientHeight) return;
+    // Adoption/resizing can clamp scrollLeft before ResizeObserver runs. Do not
+    // replace the last valid scene center with those intermediate coordinates.
+    if (this.viewportGeometryChanged()) { this.pendingViewport = true; return; }
+    this.recordViewportGeometry();
+    const vb = this.layout.viewBox;
+    this.viewportState = {
+      x: vb[0] + (this.canvasEl.scrollLeft + this.canvasEl.clientWidth / 2) / this.zoom,
+      y: vb[1] + (this.canvasEl.scrollTop + this.canvasEl.clientHeight / 2) / this.zoom,
+      zoom: this.zoom
+    };
+  }
+
+  viewportGeometryChanged() {
+    const g = this.viewportGeometry, canvas = this.canvasEl;
+    return !!g && (g.document !== canvas.ownerDocument || g.width !== canvas.clientWidth || g.height !== canvas.clientHeight);
+  }
+
+  recordViewportGeometry() {
+    const canvas = this.canvasEl;
+    this.viewportGeometry = { document: canvas.ownerDocument, width: canvas.clientWidth, height: canvas.clientHeight };
+  }
+
+  onViewportResize() {
+    if (!this.canvasEl.clientWidth || !this.canvasEl.clientHeight || this.viewportGeometryChanged()) this.pendingViewport = true;
+    this.restoreViewport();
+  }
+
+  restoreViewport() {
+    if (!this.pendingViewport || !this.layout || !this.canvasEl?.clientWidth || !this.canvasEl.clientHeight) return;
+    if (this.viewportState) {
+      const v = this.viewportState, vb = this.layout.viewBox;
+      this.zoom = v.zoom;
+      this.applyZoom();
+      this.canvasEl.scrollLeft = (v.x - vb[0]) * this.zoom - this.canvasEl.clientWidth / 2;
+      this.canvasEl.scrollTop = (v.y - vb[1]) * this.zoom - this.canvasEl.clientHeight / 2;
+    } else this.centerOnContent();
+    this.recordViewportGeometry();
+    this.pendingViewport = false;
+    this.rememberViewport();
+  }
 
   constructor(leaf: WorkspaceLeaf, plugin: any) { super(leaf); this.plugin = plugin; }
   getViewType(): string { return VIEW_TYPE_FREEPLANE; }
@@ -91,6 +171,8 @@ export class FreeplaneView extends FileView {
   canAcceptExtension(extension: string): boolean { return extension === "mm"; }
 
   async onOpen() {
+    const document = this.contentEl.ownerDocument;
+    const window = this.ownerWindow;
     this.contentEl.empty();
     this.contentEl.addClass("fp-view");
     this.canvasEl = this.contentEl.createDiv({ cls: "fp-canvas" });
@@ -105,6 +187,14 @@ export class FreeplaneView extends FileView {
     this.canvasEl.appendChild(this.svg);
     this.sidebarEl = this.contentEl.createDiv({ cls: "fp-sidebar" });
     if (this.sidebarHidden) this.sidebarEl.style.display = "none";
+    this.register(this.contentEl.onWindowMigrated(() => {
+      this.pendingViewport = true;
+      // Use the destination window's frame: its layout may not be ready during adoption.
+      const owner = this.ownerWindow;
+      owner.requestAnimationFrame(() => {
+        if (this.canvasEl.isConnected && this.ownerWindow === owner) this.onViewportResize();
+      });
+    }));
 
     if (window.visualViewport) {
       const viewport = window.visualViewport;
@@ -116,16 +206,25 @@ export class FreeplaneView extends FileView {
         viewport.removeEventListener("scroll", changed);
       });
     }
-    this.registerDomEvent(window, "resize", () => this.scheduleKeyboardViewportUpdate());
-    this.registerDomEvent(document, "scroll", () => this.scheduleKeyboardViewportUpdate(), true);
-    const keyboardResizeObserver = new ResizeObserver(() => this.scheduleKeyboardViewportUpdate());
+    this.registerHostEvent(window, "resize", () => this.scheduleKeyboardViewportUpdate());
+    this.registerHostEvent(document, "scroll", () => this.scheduleKeyboardViewportUpdate(), true);
+    const keyboardResizeObserver = new ResizeObserver(() => {
+      this.scheduleKeyboardViewportUpdate();
+      this.onViewportResize();
+      if (this.layout && this.measureMd(this.mdPass)) this.renderAll();
+    });
     keyboardResizeObserver.observe(this.contentEl);
+    keyboardResizeObserver.observe(this.canvasEl);
     this.register(() => keyboardResizeObserver.disconnect());
+    this.registerDomEvent(this.canvasEl, "scroll", () => {
+      this.rememberViewport();
+      this.app.workspace.requestSaveLayout();
+    });
 
     // ALL hotkeys come from hotkeys.json, dispatched in capture phase
-    this.registerDomEvent(window, "keydown", (e: KeyboardEvent) => {
+    this.registerHostEvent(window, "keydown", (e: KeyboardEvent) => {
       if (this.app.workspace.activeLeaf !== this.leaf) return;
-      if (e.target instanceof HTMLTextAreaElement && this.contentEl.contains(e.target)
+      if (isTextArea(e.target) && this.contentEl.contains(e.target)
         && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.code === "KeyB" || e.code === "KeyI" || (!e.code && /^[bi]$/i.test(e.key)))) {
         e.preventDefault(); e.stopImmediatePropagation();
         toggleEmphasis(e.target, (e.code === "KeyB" || (!e.code && e.key.toLowerCase() === "b")) ? "**" : "*");
@@ -133,7 +232,7 @@ export class FreeplaneView extends FileView {
       }
       const action = matchAction(e);
       if (action === "freeplane:insert-math") {
-        if (e.target instanceof HTMLTextAreaElement && this.contentEl.contains(e.target)) {
+        if (isTextArea(e.target) && this.contentEl.contains(e.target)) {
           e.preventDefault(); e.stopImmediatePropagation(); insertMath(e.target);
         }
         return;
@@ -146,26 +245,26 @@ export class FreeplaneView extends FileView {
       this.runAction(action);
     }, true);
 
-    this.registerDomEvent(window, "copy", (e: ClipboardEvent) => this.onClipboardCopy(e, false));
+    this.registerHostEvent(window, "copy", (e: ClipboardEvent) => this.onClipboardCopy(e, false));
     // Windows may emit contextmenu on key release after our keydown shortcut
     // already opened a menu. Catch it before it reaches the focused canvas.
-    this.registerDomEvent(window, "contextmenu", (e: MouseEvent) => {
+    this.registerHostEvent(window, "contextmenu", (e: MouseEvent) => {
       if (Date.now() >= this.keyboardMenuUntil) return;
       e.preventDefault();
       e.stopImmediatePropagation();
     }, true);
     // Real mouse/touch interactions must retain their normal context menus.
-    this.registerDomEvent(window, "pointerdown", () => { this.keyboardMenuUntil = 0; }, true);
-    this.registerDomEvent(window, "keyup", (e: KeyboardEvent) => {
+    this.registerHostEvent(window, "pointerdown", () => { this.keyboardMenuUntil = 0; }, true);
+    this.registerHostEvent(window, "keyup", (e: KeyboardEvent) => {
       if (e.key === "ContextMenu" && this.keyboardMenuUntil) this.keyboardMenuUntil = Date.now() + 500;
     }, true);
-    this.registerDomEvent(window, "cut", (e: ClipboardEvent) => this.onClipboardCopy(e, true));
-    this.registerDomEvent(window, "paste", (e: ClipboardEvent) => this.onClipboardPaste(e));
+    this.registerHostEvent(window, "cut", (e: ClipboardEvent) => this.onClipboardCopy(e, true));
+    this.registerHostEvent(window, "paste", (e: ClipboardEvent) => this.onClipboardPaste(e));
 
-    this.registerDomEvent(document, "pointermove", (e: PointerEvent) => this.onDragMove(e));
-    this.registerDomEvent(document, "pointerup", (e: PointerEvent) => this.onDragEnd(e));
-    this.registerDomEvent(document, "pointermove", (e: PointerEvent) => this.onAreaSelectMove(e));
-    this.registerDomEvent(document, "pointerup", (e: PointerEvent) => { if (e.pointerType !== "touch") this.onAreaSelectEnd(); });
+    this.registerHostEvent(document, "pointermove", (e: PointerEvent) => this.onDragMove(e));
+    this.registerHostEvent(document, "pointerup", (e: PointerEvent) => this.onDragEnd(e));
+    this.registerHostEvent(document, "pointermove", (e: PointerEvent) => this.onAreaSelectMove(e));
+    this.registerHostEvent(document, "pointerup", (e: PointerEvent) => { if (e.pointerType !== "touch") this.onAreaSelectEnd(); });
     this.registerDomEvent(this.canvasEl, "wheel", (e: WheelEvent) => {
       e.preventDefault();
       const scale = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? this.canvasEl.clientHeight : 1;
@@ -239,10 +338,14 @@ export class FreeplaneView extends FileView {
       if (this.isEditableTarget(e.target)) return;
       this.hidePreview();
       if (e.shiftKey) { this.startAreaSelection(e); return; }
-      this.panning = { startX: e.clientX, startY: e.clientY, scrollLeft: this.canvasEl.scrollLeft, scrollTop: this.canvasEl.scrollTop, moved: false };
+      this.suppressNextClick = false;
+      this.canvasEl.setPointerCapture(e.pointerId);
+      this.panning = { pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, scrollLeft: this.canvasEl.scrollLeft, scrollTop: this.canvasEl.scrollTop, moved: false };
     });
-    this.registerDomEvent(document, "pointermove", (e: PointerEvent) => {
+    this.registerHostEvent(document, "pointermove", (e: PointerEvent) => {
       if (!this.panning) return;
+      if (e.pointerId !== this.panning.pointerId) return;
+      if (!(e.buttons & 1)) { this.cancelPointerInteraction(); return; }
       const dx = e.clientX - this.panning.startX, dy = e.clientY - this.panning.startY;
       if (!this.panning.moved && Math.hypot(dx, dy) < 4) return;
       this.panning.moved = true;
@@ -250,17 +353,21 @@ export class FreeplaneView extends FileView {
       this.canvasEl.scrollLeft = this.panning.scrollLeft - dx;
       this.canvasEl.scrollTop = this.panning.scrollTop - dy;
     });
-    this.registerDomEvent(document, "pointerup", () => {
+    this.registerHostEvent(document, "pointerup", (e: PointerEvent) => {
       if (!this.panning) return;
+      if (e.pointerId !== this.panning.pointerId) return;
       if (this.panning.moved) this.suppressNextClick = true;
       this.panning = null;
       this.canvasEl.removeClass("fp-panning");
     });
+    this.registerHostEvent(document, "pointercancel", () => this.cancelPointerInteraction());
+    this.registerDomEvent(this.canvasEl, "lostpointercapture", () => this.cancelPointerInteraction());
+    this.registerHostEvent(window, "blur", () => this.cancelPointerInteraction());
 
     this.registerDomEvent(this.canvasEl, "mouseover", (e: MouseEvent) => this.onLinkHoverOver(e));
     this.registerDomEvent(this.canvasEl, "mouseout", (e: MouseEvent) => this.onLinkHoverOut(e));
-    this.registerDomEvent(document, "keydown", (e: KeyboardEvent) => { if (e.key === "Control" || e.key === "Meta") this.setCtrlPreview(true); });
-    this.registerDomEvent(document, "keyup", (e: KeyboardEvent) => { if (e.key === "Control" || e.key === "Meta") this.setCtrlPreview(false); });
+    this.registerHostEvent(document, "keydown", (e: KeyboardEvent) => { if (e.key === "Control" || e.key === "Meta") this.setCtrlPreview(true); });
+    this.registerHostEvent(document, "keyup", (e: KeyboardEvent) => { if (e.key === "Control" || e.key === "Meta") this.setCtrlPreview(false); });
 
     this.registerEvent(this.app.vault.on("modify", async (file) => {
       if (!(file instanceof TFile)) return;
@@ -350,6 +457,18 @@ export class FreeplaneView extends FileView {
     const proto: any = Object.getPrototypeOf(Object.getPrototypeOf(this));
     try { if (proto?.onUnloadFile) await proto.onUnloadFile.call(this, file); } catch (e) { console.error(e); }
   }
+  cancelPointerInteraction() {
+    const pointerId = this.panning?.pointerId;
+    this.panning = null;
+    this.dragging = null;
+    this.dropHint = null;
+    this.areaSelecting = null;
+    this.touchGesture = null;
+    this.canvasEl?.removeClass("fp-panning", "fp-dragging");
+    this.svg?.querySelector("#fp-area-select")?.remove();
+    this.updateDropOverlay();
+    if (pointerId !== undefined && this.canvasEl.hasPointerCapture(pointerId)) this.canvasEl.releasePointerCapture(pointerId);
+  }
   async onClose() {
     try { await this.flushRecovery(); } catch {}
     if (this.keyboardEditSession) this.keyboardEditSession.editor.remove();
@@ -362,6 +481,7 @@ export class FreeplaneView extends FileView {
   }
 
   beginKeyboardEdit(id: string, editor: HTMLTextAreaElement) {
+    const window = this.ownerWindow;
     this.keyboardRestoreToken++;
     const viewport = window.visualViewport;
     const editorBox = editor.getBoundingClientRect();
@@ -403,6 +523,7 @@ export class FreeplaneView extends FileView {
   }
 
   scheduleKeyboardViewportUpdate() {
+    const window = this.ownerWindow;
     if (!this.keyboardEditSession) return;
     if (this.keyboardViewportFrame) window.cancelAnimationFrame(this.keyboardViewportFrame);
     if (this.keyboardViewportTimer) window.clearTimeout(this.keyboardViewportTimer);
@@ -417,6 +538,7 @@ export class FreeplaneView extends FileView {
   }
 
   updateKeyboardEditViewport() {
+    const window = this.ownerWindow;
     const session = this.keyboardEditSession;
     if (!session || !this.canvasEl?.isConnected) return;
     // Preserve the top-left scene origin, including host containers that native
@@ -449,6 +571,7 @@ export class FreeplaneView extends FileView {
   }
 
   centerNodeInVisibleArea(id: string) {
+    const window = this.ownerWindow;
     const node = this.svg.querySelector('.fp-node[data-id="' + cssEscape(id) + '"]');
     if (!node) return;
     const box = node.getBoundingClientRect(), canvas = this.canvasEl.getBoundingClientRect();
@@ -463,6 +586,7 @@ export class FreeplaneView extends FileView {
   }
 
   sizeCanvasForKeyboard() {
+    const window = this.ownerWindow;
     const viewport = window.visualViewport;
     const visibleHeight = Math.min(viewport?.height || Number.POSITIVE_INFINITY, window.innerHeight);
     const top = Math.max(0, this.contentEl.getBoundingClientRect().top);
@@ -483,6 +607,7 @@ export class FreeplaneView extends FileView {
   }
 
   restorePreKeyboardPosition(session: any) {
+    const window = this.ownerWindow;
     if (this.keyboardEditSession !== session) return;
     this.keyboardEditSession = null;
     this.clearKeyboardCanvasSize();
@@ -543,6 +668,8 @@ export class FreeplaneView extends FileView {
   async loadFile(file: TFile) {
     if (!this.canvasEl) { this.pendingFile = file; return; }
     this.pendingFile = null;
+    if (this.loadedPath && this.loadedPath !== file.path) this.viewportState = null;
+    this.pendingViewport = true;
     try {
       (this as any).file = file;
       const text = await this.app.vault.read(file);
@@ -564,9 +691,7 @@ export class FreeplaneView extends FileView {
       this.dirty = rec.dirty;
       this.clearSelection();
       this.renderAll();
-      this.centerOnContent();
-      requestAnimationFrame(() => this.centerOnContent());
-      window.setTimeout(() => this.centerOnContent(), 100);
+      this.restoreViewport();
     } catch (e: any) {
       this.doc = null; this.loadedPath = null;
       this.renderError(e?.message || String(e));
@@ -617,9 +742,11 @@ export class FreeplaneView extends FileView {
 
   measureMd(token: number): boolean {
     if (token !== this.mdPass) return false;
+    if (!this.canvasEl.clientWidth || !this.canvasEl.clientHeight) return false;
     const divs = Array.from(this.svg.querySelectorAll(".fp-md")) as HTMLElement[];
     let changed = false;
     for (const div of divs) {
+      if (!div.isConnected || !div.getClientRects().length || !div.offsetWidth || !div.offsetHeight) continue;
       const id = (div.getAttribute("data-id") || "") + (div.hasAttribute("data-type") ? ":" + div.getAttribute("data-type") : "");
       // PDF page canvases grow asynchronously. Measure their bounded viewport,
       // never their internal scroll extent, or every load rebuilds the viewer.
@@ -753,6 +880,7 @@ export class FreeplaneView extends FileView {
   }
   onAreaSelectMove(e: PointerEvent) {
     if (!this.areaSelecting || e.pointerType === "touch") return;
+    if (!(e.buttons & 1)) { this.cancelPointerInteraction(); return; }
     e.preventDefault();
     const cur = clientToSvg(this.svg, e.clientX, e.clientY);
     this.areaSelecting.current = cur;
@@ -901,6 +1029,8 @@ export class FreeplaneView extends FileView {
     if (!this.svg || !this.layout) return;
     this.svg.setAttribute("width", String(Math.round(this.layout.width * this.zoom)));
     this.svg.setAttribute("height", String(Math.round(this.layout.height * this.zoom)));
+    this.svg.style.width = `${Math.round(this.layout.width * this.zoom)}px`;
+    this.svg.style.height = `${Math.round(this.layout.height * this.zoom)}px`;
   }
 
   clearSelection() { this.selectedId = null; this.selectedIds.clear(); }
@@ -1021,6 +1151,7 @@ export class FreeplaneView extends FileView {
       const r = this.canvasEl.getBoundingClientRect();
       anchor = clientToSvg(this.svg, r.left + r.width / 2, r.top + r.height / 2);
     }
+    useTextMetrics(this.contentEl);
     this.layout = layoutMap(this.doc, this.richExpanded, this.mdSizes, this.imageSizes);
     renderMap(this.svg, this.layout, this.selectedIds, {
       select: (id: string, e: MouseEvent) => this.selectNode(id, e.shiftKey),
@@ -1048,7 +1179,8 @@ export class FreeplaneView extends FileView {
     }
     this.renderMarkdownPass();
     this.renderSidebar();
-    this.ensureSelectedVisible();
+    if (!this.pendingViewport) this.ensureSelectedVisible();
+    this.restoreViewport();
     (this.leaf as any).updateHeader?.();
   }
 
@@ -1091,11 +1223,11 @@ export class FreeplaneView extends FileView {
     details.style.fontSize = `${settings.detailsFontSize}px`;
     details.style.fontFamily = "var(--font-text)";
     this.attachSuggest(details);
-    details.value = richContentSource(el, "DETAILS");
+    details.value = richContentPreviewSource(el, "DETAILS");
     this.sidebarEl.createEl("label", { text: "NOTE richcontent" });
     const note = this.sidebarEl.createEl("textarea");
     this.attachSuggest(note);
-    note.value = richContentSource(el, "NOTE");
+    note.value = richContentPreviewSource(el, "NOTE");
     const update = this.sidebarEl.createEl("button", { text: "Update node", cls: "mod-cta" });
     const doUpdate = () => {
       try { this.updateWholeNode(this.selectedId!, textInput.value, details.value, note.value); new Notice("Node updated."); }
@@ -1324,7 +1456,7 @@ export class FreeplaneView extends FileView {
       links.push(`![[${path}]]`);
     }
     if (this.doc !== doc) return;
-    if (target instanceof HTMLTextAreaElement && target.isConnected) {
+    if (isTextArea(target) && target.isConnected) {
       target.setRangeText(links.join("\n"), target.selectionStart, target.selectionEnd, "end");
       target.dispatchEvent(new Event("input", { bubbles: true }));
     } else {
@@ -1548,8 +1680,8 @@ export class FreeplaneView extends FileView {
     if (!el) return;
     const before = serializeDoc(this.doc);
     setText(el, text);
-    setRichContent(this.doc, el, "DETAILS", details);
-    setRichContent(this.doc, el, "NOTE", note);
+    if (details !== richContentPreviewSource(el, "DETAILS")) setRichContent(this.doc, el, "DETAILS", details);
+    if (note !== richContentPreviewSource(el, "NOTE")) setRichContent(this.doc, el, "NOTE", note);
     this.commit(before);
   }
   updateRichContent(id: string, type: "DETAILS" | "NOTE", source: string) {
@@ -1761,6 +1893,7 @@ export class FreeplaneView extends FileView {
   onDragMove(e: PointerEvent) {
     if (e.pointerType === "touch") return;
     if (!this.dragging || !this.layout) return;
+    if (!(e.buttons & 1)) { this.cancelPointerInteraction(); return; }
     if (!this.dragging.started) {
       const dx = e.clientX - this.dragging.startX, dy = e.clientY - this.dragging.startY;
       if (Math.hypot(dx, dy) < 5) return;
@@ -1853,11 +1986,13 @@ export class FreeplaneView extends FileView {
     if (!n) return;
     const nodeG = this.svg.querySelector('.fp-node[data-id="' + cssEscape(id) + '"]') as SVGGElement | null;
     if (!nodeG) return;
-    const box = nodeG.getBoundingClientRect();
+    const box = nodeG.querySelector("rect")!.getBoundingClientRect();
     const canvasBox = this.canvasEl.getBoundingClientRect();
     const input = this.canvasEl.createEl("textarea", { cls: "fp-inline-edit" }) as HTMLTextAreaElement;
     this.attachSuggest(input);
     input.value = n.text || "";
+    input.style.fontWeight = n.fontBold ? "700" : "400";
+    input.style.fontStyle = n.fontItalic ? "italic" : "normal";
     input.style.left = (box.left - canvasBox.left + this.canvasEl.scrollLeft) + "px";
     input.style.top = (box.top - canvasBox.top + this.canvasEl.scrollTop) + "px";
     const scale = box.width / Math.max(n.width, 1);
@@ -1881,15 +2016,17 @@ export class FreeplaneView extends FileView {
   }
 
   resizeInlineEditor(input: HTMLTextAreaElement, fs: number, scale: number) {
-    const family = getComputedStyle(input).fontFamily;
+    const style = input.ownerDocument.defaultView!.getComputedStyle(input);
+    const family = style.fontFamily;
     // Node and details share the same pixel limit; details use their own font size.
     const limit = characterLimitPixels(settings.nodeMaxWidthSymbols, 13 * scale, family);
-    const longest = Math.max(0, ...input.value.split("\n").map(line => textPixels(line, fs, false, false, family)));
+    const longest = Math.max(0, ...input.value.split("\n").map(line => textPixels(line, fs, Number(style.fontWeight) >= 600, style.fontStyle === "italic", family)));
     input.style.boxSizing = "border-box";
-    input.style.lineHeight = "1.35";
+    input.style.lineHeight = `${input.classList.contains("fp-inline-rich-edit") ? fs * 1.35 : 16 * scale}px`;
+    input.style.padding = `${7 * scale}px ${10 * scale}px`;
     input.style.whiteSpace = "pre-wrap";
     input.style.overflowWrap = "anywhere";
-    input.style.width = Math.ceil(Math.min(limit, Math.max(40 * scale, longest + 2 * scale)) + 14) + "px";
+    input.style.width = Math.ceil(Math.min(limit, Math.max(40 * scale, longest)) + 22 * scale) + "px";
     input.style.maxHeight = `${(14 + settings.nodeMaxHeightLines * 16) * scale}px`;
     input.style.overflowY = "auto";
     input.style.height = "0px";
@@ -1915,7 +2052,8 @@ export class FreeplaneView extends FileView {
     const ta = this.canvasEl.createEl("textarea", { cls: "fp-inline-edit fp-inline-rich-edit" }) as HTMLTextAreaElement;
     this.attachSuggest(ta);
     ta.addEventListener("input", () => this.scheduleKeyboardViewportUpdate());
-    ta.value = richContentSource(el, type);
+    ta.value = richContentPreviewSource(el, type);
+    const originalValue = ta.value;
     ta.style.left = `${box.left - canvasBox.left + this.canvasEl.scrollLeft}px`;
     ta.style.top = `${box.top - canvasBox.top + this.canvasEl.scrollTop}px`;
 
@@ -1925,7 +2063,7 @@ export class FreeplaneView extends FileView {
     resizeRich();
     ta.addEventListener("input", resizeRich);
     let done = false;
-    const commit = () => { if (done) return; done = true; const v = ta.value; this.finishKeyboardEdit(ta); ta.remove(); this.updateRichContent(id, type, v); };
+    const commit = () => { if (done) return; done = true; const v = ta.value; this.finishKeyboardEdit(ta); ta.remove(); if (v !== originalValue) this.updateRichContent(id, type, v); };
     const cancel = () => { if (done) return; done = true; this.finishKeyboardEdit(ta); ta.remove(); };
     ta.addEventListener("keydown", (e: KeyboardEvent) => { e.stopPropagation(); if (e.key === "Escape") { e.preventDefault(); cancel(); } if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); commit(); } });
     ta.addEventListener("blur", () => commit());
