@@ -1,4 +1,6 @@
 import { searchPattern, SearchOptions } from "./searchReplace";
+import { MapTarget, revisionOf, targetAt } from "./mm/indexProjection";
+import { childNodeElements } from "./mm/xml";
 import { wikiLabel } from "./mm/md";
 import { toggleEmphasis, insertMath } from "./editorFormatting";
 import { characterLimitPixels, textPixels, useTextMetrics } from "./mm/textMetrics";
@@ -50,6 +52,9 @@ export class FreeplaneView extends FileView {
   mdComponent: any = null;
   mdPass = 0;
   richExpanded = new Set<string>();
+  transientExpanded = new Set<Element>();
+  pendingIndexedTarget: MapTarget | null = null;
+  loadedRevision = '';
   sidebarHidden = true;
   canvasEl!: HTMLElement;
   svg!: SVGSVGElement;
@@ -673,6 +678,8 @@ export class FreeplaneView extends FileView {
     try {
       (this as any).file = file;
       const text = await this.app.vault.read(file);
+      this.loadedRevision = revisionOf(text);
+      this.transientExpanded.clear();
       const rec = await this.checkRecovery(file, text);
       this.originalText = rec.mmText;
       this.doc = parseMm(rec.xml);
@@ -692,6 +699,9 @@ export class FreeplaneView extends FileView {
       this.clearSelection();
       this.renderAll();
       this.restoreViewport();
+      if (this.pendingIndexedTarget?.path === file.path) {
+        const target = this.pendingIndexedTarget; this.pendingIndexedTarget = null; this.revealIndexedTarget(target);
+      }
     } catch (e: any) {
       this.doc = null; this.loadedPath = null;
       this.renderError(e?.message || String(e));
@@ -1152,7 +1162,7 @@ export class FreeplaneView extends FileView {
       anchor = clientToSvg(this.svg, r.left + r.width / 2, r.top + r.height / 2);
     }
     useTextMetrics(this.contentEl);
-    this.layout = layoutMap(this.doc, this.richExpanded, this.mdSizes, this.imageSizes);
+    this.layout = layoutMap(this.doc, this.richExpanded, this.mdSizes, this.imageSizes, this.transientExpanded);
     renderMap(this.svg, this.layout, this.selectedIds, {
       select: (id: string, e: MouseEvent) => this.selectNode(id, e.shiftKey),
       toggleFold: (id: string) => this.toggleFold(id),
@@ -1839,6 +1849,9 @@ export class FreeplaneView extends FileView {
     if (!this.doc) return;
     const el = nodeById(this.doc, id);
     if (!el) return;
+    if (this.transientExpanded.delete(el) && el.getAttribute('FOLDED') === 'true') {
+      this.renderAll(); return;
+    }
     const before = serializeDoc(this.doc);
     if (!toggleFolded(el)) return;
     this.commit(before);
@@ -2299,11 +2312,45 @@ export class FreeplaneView extends FileView {
     else if (!count) this.searchNode(1);
     else this.searchNode(0);
   }
+  setEphemeralState(state: any) {
+    super.setEphemeralState(state);
+    let target = state?.freeplaneTarget as MapTarget | undefined;
+    const record = this.file && this.plugin.nativeIndex?.get(this.file.path);
+    if (!target && record && state?.match) target = targetAt(record, state.match.content, state.match.matches) || undefined;
+    if (target) this.revealIndexedTarget(target);
+  }
+
+  revealIndexedTarget(target: MapTarget) {
+    if (!this.doc || this.loadedPath !== target.path) { this.pendingIndexedTarget = target; return; }
+    let el: Element | undefined;
+    const all: Element[] = [];
+    const walk = (parent: Element) => { for (const node of childNodeElements(parent)) { all.push(node); walk(node); } };
+    walk(this.doc.documentElement);
+    if (target.id) {
+      const found = all.filter(n => n.getAttribute('ID') === target.id);
+      if (found.length === 1) el = found[0];
+    } else if (!this.dirty && target.revision === this.loadedRevision) {
+      let current: Element | undefined = this.doc.documentElement;
+      for (const index of target.branch) current = current && childNodeElements(current)[index];
+      el = current;
+    }
+    if (!el) { new Notice('Search result is stale or its node is ambiguous. Map opened without selecting a node.'); return; }
+    const id = el.getAttribute('ID');
+    if (!id || all.filter(n => n.getAttribute('ID') === id).length !== 1) {
+      new Notice('This map has ambiguous node IDs. Opened without guessing a node.'); return;
+    }
+    for (let parent = el.parentElement; parent?.nodeName.toLowerCase() === 'node'; parent = parent.parentElement) this.transientExpanded.add(parent);
+    this.selectOnly(id);
+    if (target.field === 'details' || target.field === 'note') this.richExpanded.add(id);
+    this.renderAll();
+    this.ownerWindow.requestAnimationFrame(() => this.centerSelectedNode());
+  }
+
   revealNode(id: string) {
     if (!this.doc) return;
     const el = nodeById(this.doc, id);
     if (!el) { new Notice("Referenced node not found."); return; }
-    for (let parent = el.parentElement; parent?.nodeName.toLowerCase() === "node"; parent = parent.parentElement) parent.removeAttribute("FOLDED");
+    for (let parent = el.parentElement; parent?.nodeName.toLowerCase() === "node"; parent = parent.parentElement) this.transientExpanded.add(parent);
     this.selectOnly(id); this.richExpanded.add(id); this.renderAll();
     requestAnimationFrame(() => this.centerSelectedNode());
   }

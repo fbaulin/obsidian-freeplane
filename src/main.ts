@@ -2,7 +2,9 @@ import { installMapOutgoingLinks } from "./outgoingLinks";
 import { installLinkIndex } from "./linkIndex";
 import { Plugin, TFolder, TFile, Notice, PluginSettingTab, Setting } from "obsidian";
 import { renamedLinks } from "./renameLinks";
-import { installSearchIndex } from "./searchIndex";
+import { NativeMapIndex } from "./nativeIndex";
+import { installNativeHost } from "./nativeHostAdapter";
+import { installNodeProtocol } from "./nativeNavigation";
 import { serializeDoc, parseMm } from "./mm/xml";
 import { FreeplaneView, VIEW_TYPE_FREEPLANE } from "./FreeplaneView";
 import { applySettings, DEFAULT_SETTINGS, settings, SETTING_FIELDS, FpSettings, validIndexFolder } from "./settings";
@@ -10,7 +12,7 @@ import { setHotkeys, HOTKEYS_FILE_DEFAULT, DEFAULT_HOTKEYS, migrateHotkeys } fro
 
 export default class FreeplanePlugin extends Plugin {
   renameQueue: Promise<void> = Promise.resolve();
-  changeSearchIndexFolder: (name: string) => Promise<void>;
+  nativeIndex!: NativeMapIndex;
   settingsQueue: Promise<void> = Promise.resolve();
   async onload() {
     this.registerView(VIEW_TYPE_FREEPLANE, (leaf) => new FreeplaneView(leaf, this));
@@ -36,9 +38,11 @@ export default class FreeplanePlugin extends Plugin {
     await this.loadConfigFiles();
     this.addSettingTab(new FreeplaneSettingsTab(this));
     // Never prune recovery at startup: the vault index/sync may be incomplete.
-    installLinkIndex(this);
+    this.nativeIndex = new NativeMapIndex(this);
+    installLinkIndex(this, this.nativeIndex);
     installMapOutgoingLinks(this);
-    this.changeSearchIndexFolder = installSearchIndex(this);
+    installNodeProtocol(this);
+    installNativeHost(this, this.nativeIndex);
 
     this.registerEvent(
       (this.app.workspace as any).on("file-menu", (menu: any, file: any) => {
@@ -100,11 +104,9 @@ export default class FreeplanePlugin extends Plugin {
       const next = { ...existing, ...settings, [key]: value };
       if (key === "searchIndexFolder") {
         if (!validIndexFolder(String(value))) throw new Error("Enter a valid folder name without slashes or reserved characters.");
-        await this.changeSearchIndexFolder(String(value));
       }
       try { await adapter.write(path, JSON.stringify(next, null, 2) + "\n"); }
       catch (error) {
-        if (key === "searchIndexFolder") await this.changeSearchIndexFolder(settings.searchIndexFolder);
         throw error;
       }
       applySettings(next);
@@ -145,16 +147,7 @@ class FreeplaneSettingsTab extends PluginSettingTab {
   display() {
     this.containerEl.empty();
     this.containerEl.createEl("p", { text: "Changes apply immediately and are saved to settings.json." });
-    new Setting(this.containerEl).setName("Search index folder")
-      .setDesc("Vault-root folder for generated search notes. Changing this renames the existing folder; choose an unused name.")
-      .addText(text => {
-        text.setValue(settings.searchIndexFolder);
-        text.inputEl.addEventListener("change", async () => {
-          const name = text.getValue().trim();
-          try { await this.owner.saveSetting("searchIndexFolder", name); text.setValue(settings.searchIndexFolder); }
-          catch (e) { new Notice(e instanceof Error ? e.message : "Could not change index folder."); text.setValue(settings.searchIndexFolder); }
-        });
-      });
+    this.containerEl.createEl("p", { text: "Maps are indexed directly in memory for Search, Tags and links. No Markdown companions are generated. Existing companion folders are left untouched." });
     for (const field of SETTING_FIELDS) {
       new Setting(this.containerEl).setName(field.name).setDesc(field.desc).addText(text => {
         const input = text.inputEl;

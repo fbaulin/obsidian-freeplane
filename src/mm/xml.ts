@@ -34,6 +34,13 @@ function htmlEntityToNumeric(text: string): string {
  * root. Guarantees every `<node>` has an ID (generates one only if missing).
  */
 export function parseMm(text: string): Document {
+  const doc = parseMmReadOnly(text);
+  ensureIds(doc.documentElement);
+  return doc;
+}
+
+/** Indexing must never repair IDs, even in an in-memory copy. */
+export function parseMmReadOnly(text: string): Document {
   const doc = new DOMParser().parseFromString(htmlEntityToNumeric(text), "application/xml");
 
   const parserError =
@@ -49,7 +56,6 @@ export function parseMm(text: string): Document {
     throw new Error("Not a Freeplane .mm file (expected <map> root element)");
   }
 
-  ensureIds(root);
   return doc;
 }
 

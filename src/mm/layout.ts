@@ -33,7 +33,8 @@ export function layoutMap(
   doc: Document,
   richExpandedIds?: Set<string>,
   mdSizes?: Record<string, { w: number; h: number }>,
-  imageSizes?: Record<string, { w: number; h: number }>
+  imageSizes?: Record<string, { w: number; h: number }>,
+  transientExpanded?: Set<Element>
 ) {
   const expanded = richExpandedIds || new Set<string>();
   const MAXSYM = settings.nodeMaxWidthSymbols;   // wrap width from settings.json    // visible previews
@@ -59,7 +60,7 @@ export function layoutMap(
   /** Recursively build one layout node (sizes now, positions later). */
   function build(el: Element, depth: number, side: string, includeChildren = true): any {
     const actualChildren = childNodeElements(el);           // real <node> kids
-    const folded = el.getAttribute("FOLDED") === "true";    // collapsed?
+    const folded = el.getAttribute("FOLDED") === "true" && !transientExpanded?.has(el);
     const visibleChildren = includeChildren && !folded ? actualChildren : [];
 
     const id = el.getAttribute("ID") || "";
